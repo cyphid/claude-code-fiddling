@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Runs on *your* machine. Thin wrapper over the `sprite` CLI for the
+# Claude Code Remote Control box.
+#
+#   sprite-cc up [name]        create/refresh the Sprite and install the kit
+#   sprite-cc login            interactive console to run /login + accept trust
+#   sprite-cc status           doctor report from inside the Sprite
+#   sprite-cc logs [service]   tail a service log (default: claude-rc)
+#   sprite-cc restart          restart the Remote Control server
+#   sprite-cc keepalive <spec> hold the Sprite awake: 4h | 12h | forever | off
+#   sprite-cc wake             wake the Sprite without opening a shell
+#   sprite-cc url              print the Sprite's URL
+#   sprite-cc console          interactive shell
+set -euo pipefail
+
+SPRITE_NAME="${SPRITE_NAME:-$(cat .sprite-name 2>/dev/null || echo claude-box)}"
+KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../sprite" && pwd)"
+S=(sprite)
+[ -n "${SPRITE_NAME:-}" ] && S+=(-s "$SPRITE_NAME")
+
+die()      { echo "error: $*" >&2; exit 1; }
+need_cli() { command -v sprite >/dev/null 2>&1 || die "sprite CLI not installed: curl -fsSL https://sprites.dev/install.sh | sh"; }
+usage()    { sed -n '5,13p' "$0" | sed 's/^# \{0,1\}//'; }
+
+cmd_up() {
+  need_cli
+  [ $# -gt 0 ] && SPRITE_NAME="$1" && S=(sprite -s "$SPRITE_NAME")
+  if ! sprite list 2>/dev/null | grep -qw "$SPRITE_NAME"; then
+    echo "==> creating sprite: $SPRITE_NAME"
+    sprite create "$SPRITE_NAME" --skip-console
+  else
+    echo "==> sprite $SPRITE_NAME exists"
+  fi
+  echo "$SPRITE_NAME" > .sprite-name
+
+  local tar; tar="$(mktemp -t cc-sprite-kit.XXXXXX.tar.gz)"
+  trap 'rm -f "$tar"' RETURN
+  tar czf "$tar" -C "$KIT_DIR" .
+
+  echo "==> uploading kit and bootstrapping"
+  "${S[@]}" exec --file "$tar:/tmp/cc-sprite-kit.tar.gz" -- bash -c '
+    set -e
+    mkdir -p "$HOME/.cc-sprite"
+    tar xzf /tmp/cc-sprite-kit.tar.gz -C "$HOME/.cc-sprite"
+    bash "$HOME/.cc-sprite/bootstrap.sh"
+    bash "$HOME/.cc-sprite/install-services.sh"
+  '
+  echo
+  echo "Next:  $0 login     # sign in to claude.ai and accept workspace trust"
+}
+
+cmd_login() {
+  echo "In the shell: cd \$HOME/work && claude   then run /login and accept the trust prompt."
+  echo "When you're done, exit the shell and run: $0 restart"
+  "${S[@]}" console
+}
+
+cmd_status()  { "${S[@]}" exec -- bash -c 'bash "$HOME/.cc-sprite/doctor.sh"'; }
+cmd_console() { "${S[@]}" console; }
+cmd_wake()    { "${S[@]}" exec -- true && echo "awake"; }
+cmd_url()     { "${S[@]}" url 2>/dev/null || sprite list; }
+
+cmd_logs() {
+  local svc="${1:-claude-rc}"
+  "${S[@]}" exec --tty -- bash -c "tail -n 100 -f /.sprite/logs/services/$svc.log"
+}
+
+cmd_restart() {
+  "${S[@]}" exec -- bash -c 'sprite-env services restart claude-rc && sprite-env services get claude-rc'
+}
+
+cmd_keepalive() {
+  local spec="${1:-}"
+  [ -n "$spec" ] || die "usage: $0 keepalive <4h|12h|forever|off>"
+  "${S[@]}" exec --env "SPEC=$spec" -- bash -c '
+    state="$HOME/.cc-sprite/state/keepalive"; mkdir -p "$(dirname "$state")"
+    case "$SPEC" in
+      off)     rm -f "$state"; echo "hold released" ;;
+      forever) echo forever > "$state"; echo "held indefinitely — this bills continuously" ;;
+      *h)      echo $(( $(date +%s) + ${SPEC%h} * 3600 )) > "$state"; echo "held for $SPEC" ;;
+      *)       echo "bad spec: $SPEC" >&2; exit 1 ;;
+    esac'
+}
+
+case "${1:-}" in
+  up)        shift; cmd_up "$@" ;;
+  login)     need_cli; cmd_login ;;
+  status)    need_cli; cmd_status ;;
+  console)   need_cli; cmd_console ;;
+  logs)      need_cli; shift; cmd_logs "$@" ;;
+  restart)   need_cli; cmd_restart ;;
+  keepalive) need_cli; shift; cmd_keepalive "$@" ;;
+  wake)      need_cli; cmd_wake ;;
+  url)       need_cli; cmd_url ;;
+  ""|-h|--help|help) usage ;;
+  *)         usage; die "unknown command: $1" ;;
+esac
