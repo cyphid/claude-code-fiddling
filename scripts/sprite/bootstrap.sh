@@ -80,4 +80,8 @@ fi
 
 chmod +x "$KIT"/*.sh "$KIT"/*.py 2>/dev/null || true
 
+# ---- keepalive hooks -------------------------------------------------------
+log "installing keepalive hooks"
+bash "$KIT/install-hooks.sh"
+
 log "bootstrap done. Next: register services with  bash $KIT/install-services.sh"

@@ -59,19 +59,70 @@ setup: close the terminal, the Sprite pauses, the session goes offline at
 claude.ai/code, and nothing on the Anthropic side can wake it — the relay doesn't
 know your Sprite's URL.
 
-So the kit installs three **Services** (runtime-owned processes that auto-start on
-boot and come back on a cold wake):
+### Why Fly's auto-wake can't do this for you
+
+Sprites really do auto-wake on inbound HTTP — that's why the status page below
+works. It just never fires for Remote Control, because **Remote Control never
+sends an inbound request**. From Anthropic's docs:
+
+> Your local Claude Code session makes outbound HTTPS requests only and never
+> opens inbound ports on your machine. When you start Remote Control, it
+> registers with the Anthropic API and **polls for work**.
+
+Both ends dial *out* to Anthropic's relay; neither dials the other. The relay
+never learns your Sprite's hostname and has no reason to make a request to it.
+When you type at claude.ai/code, your message lands in the relay and waits for
+the Sprite's poller to collect it — and a paused Sprite has no poller running,
+because the pause froze it and dropped its TCP connections. The wake trigger and
+the transport point in opposite directions.
+
+Making auto-wake work would take one of:
+
+- **A wake webhook per session on Anthropic's side** — a URL the relay pings when
+  work arrives. No such setting exists today.
+- **Something else making the inbound request.** Anything that hits the Sprite
+  URL wakes it: the status page from your phone, `sprite-cc wake`, or a cron on
+  another host. Pinging every 5 minutes buys you "check for work every 5
+  minutes" at roughly a 10% duty cycle — much cheaper than always-on, at the
+  cost of up to 5 minutes before Claude notices your message.
+
+So the kit does the next best thing: the Sprite holds *itself* awake whenever
+Claude is working or waiting on you, and you only wake it by hand for the first
+message of a session.
+
+## What the kit installs
+
+Three **Services** — runtime-owned processes that auto-start on boot and come
+back on a cold wake:
 
 - **`claude-rc`** — runs `claude remote-control` in your project directory.
   Restarting it in the same directory re-attaches the sessions the previous
   server was serving, so a cold wake usually drops you back into the same
   session rather than a fresh one. (That re-attach window is about four hours.)
 - **`cc-keepalive`** — refreshes a Sprites **task**, which is a hold on the
-  current run. While a task is live the Sprite stays up. The hold is
-  **deadline-based by default** so a forgotten box can't bill forever.
+  current run. While a task is live the Sprite stays up. Deadline-based, so a
+  forgotten hold can't bill forever.
 - **`cc-wake`** — a small status page on `:8080`. Loading it wakes the Sprite,
   shows whether Remote Control is actually up, and gives you buttons to hold the
   box awake. This is the URL you bookmark on your phone.
+
+Plus **Claude Code hooks** that drive the hold automatically, so you rarely set
+one by hand:
+
+| Hook | Effect on the hold | Why |
+| --- | --- | --- |
+| `UserPromptSubmit` | extend to 1h | a turn is starting |
+| `PostToolUse` | extend to 30m | long turns keep pushing the deadline out |
+| `Notification` | extend to 1h | blocked on a permission prompt — pausing here strands it |
+| `Stop` / `SessionEnd` | set to 5m | idle again: short grace window, then pause |
+
+`Notification` is the one that earns its keep: without it the box can pause while
+a permission prompt waits for you, which is exactly when you're least likely to
+be watching a terminal.
+
+This is the composition Fly's docs describe — "a Service launches the agent, the
+agent registers a task while it's working". The hooks are how the agent
+registers it.
 
 ## Setup
 
@@ -142,16 +193,21 @@ box and gives you the same hold buttons. The URL stays behind Sprite auth by
 default; `sprite url update --auth public` removes that, which also means anyone
 with the link can wake — and bill — your box.
 
-**Two ways to run it, pick per session:**
+The normal loop is: wake the box, type at claude.ai/code, and let the hooks take
+it from there — they hold the Sprite for the whole turn and release it about five
+minutes after Claude goes idle. You only reach for `keepalive` by hand in two
+cases:
 
-- **Pause-friendly (default).** No hold. The box sleeps between sessions and you
-  pay for storage only. Wake it from the bookmark or `sprite-cc wake` before you
-  start. Best if you work in bursts.
-- **Held awake.** `sprite-cc keepalive 8h` before a long autonomous run, so a mid-turn
-  pause can't interrupt Claude. Set the hold to cover the work, not the week.
+- **Before a long autonomous run** where you want headroom beyond what the hooks
+  grant: `sprite-cc keepalive 8h`. Set the hold to cover the work, not the week.
+- **To cut a hold short**: `sprite-cc keepalive off`.
 
-`keepalive forever` exists but bills continuously; the status page and doctor
-both call it out for that reason.
+`keepalive forever` exists but bills continuously, and overrides the hooks until
+you clear it. The status page and the doctor both flag it for that reason.
+
+To skip the manual wake entirely, point a cron or uptime pinger at
+`https://<sprite>/healthz` — every hit wakes the box long enough for the poller
+to check the relay.
 
 ## Cost
 
@@ -197,6 +253,8 @@ scripts/sprite/install-services.sh
 scripts/sprite/claude-rc.sh     # service: claude remote-control
 scripts/sprite/keepalive.sh     # service: Sprites task heartbeat
 scripts/sprite/wake.py          # service: :8080 status/wake page
+scripts/sprite/hold.sh          # sets the hold deadline (called by hooks)
+scripts/sprite/install-hooks.sh # merges the hooks into ~/.claude/settings.json
 scripts/sprite/doctor.sh        # health checks
 ```
 
@@ -206,4 +264,5 @@ scripts/sprite/doctor.sh        # health checks
 - [Sprites quickstart](https://docs.sprites.dev/quickstart/) · [Working with Sprites](https://docs.sprites.dev/working-with-sprites/) · [CLI commands](https://docs.sprites.dev/cli/commands/)
 - [Keeping a Sprite Running](https://docs.sprites.dev/keeping-sprites-running/) — Services and Tasks
 - [Claude Managed Agents on Sprites](https://docs.sprites.dev/integrations/claude-managed-agents/)
-- [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control)
+- [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) — see *Connection and security* for the outbound-only transport
+- [Claude Code hooks](https://code.claude.com/docs/en/hooks)
